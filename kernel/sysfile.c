@@ -15,6 +15,9 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "syscall.h"
+
+
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -309,10 +312,24 @@ sys_open(void)
   struct file *f;
   struct inode *ip;
   int n;
+  struct proc *p = myproc();
 
   argint(1, &omode);
   if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
+
+  if((p->syscall_mask & (1 << SYS_open)) != 0) {
+    // 路径不匹配则拒绝
+    const char *a = path;
+    const char *b = p->allowed_path;
+    while(*a != 0 && *b != 0 && *a == *b){
+        a++;
+        b++;
+    }
+    if(*a != *b) {
+        return -1;
+    }
+  }
 
   begin_op();
 
@@ -438,9 +455,23 @@ sys_exec(void)
   int i;
   uint64 uargv, uarg;
 
+  struct proc *p = myproc();
+
   argaddr(1, &uargv);
   if(argstr(0, path, MAXPATH) < 0) {
     return -1;
+  }
+
+  if((p->syscall_mask & (1 << SYS_exec)) != 0) {
+    const char *a = path;
+    const char *b = p->allowed_path;
+    while(*a != 0 && *b != 0 && *a == *b){
+        a++;
+        b++;
+    }
+    if(*a != *b) {
+        return -1;
+    }
   }
   memset(argv, 0, sizeof(argv));
   for(i=0;; i++){

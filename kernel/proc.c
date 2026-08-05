@@ -287,6 +287,8 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  np->syscall_mask = p->syscall_mask;
+  strncpy(np->allowed_path, p->allowed_path, MAXPATH);
   pid = np->pid;
 
   release(&np->lock);

@@ -1,0 +1,22 @@
+1. Looking at the backtrace output, which function called syscall?
+usertrap (kernel/trap.c)
+
+2. What is the value of p->trapframe->a7 and what does that value represent?
+The value stored in a7 is the system call number. RISC-V uses register a7 to pass syscall number from user space to kernel; the kernel uses this number to index the syscalls array and execute the corresponding system call handler function.
+(In  debug snapshot, the captured a7 value is 22, which stands for the write syscall.)
+
+3. What was the previous mode that the CPU was in?
+User mode.
+The sstatus register SPP bit is 0, which indicates the CPU was executing user-mode instructions before entering supervisor mode via syscall trap.
+
+4. Write down the assembly instruction the kernel is panicing at. Which register corresponds to the variable num?
+Fault assembly instruction: lw a3, 0(zero)
+Variable num is stored in register a3.
+
+5. Why does the kernel crash? Hint: look at figure 3-3 in the text; is address 0 mapped in the kernel address space? Is that confirmed by the value in scause above?
+Address 0 is not mapped in xv6 kernel address space. Reading virtual address 0 triggers a load page fault.
+scause = 0xd (13 in decimal), which is defined as Load page fault in RISC-V architecture, confirming this invalid memory access is the crash cause.
+
+6. What is the name of the process that was running when the kernel paniced? What is its process id (pid)?
+Process name: init
+PID: 1

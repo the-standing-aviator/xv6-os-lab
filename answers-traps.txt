@@ -1,0 +1,97 @@
+RISC-V assembly questions
+=========================
+
+1. Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
+
+   In the RISC-V calling convention, function arguments are passed in registers a0-a7
+   (x10-x17). Specifically:
+   - a0 (x10): first argument
+   - a1 (x11): second argument
+   - a2 (x12): third argument
+   - a3 (x13): fourth argument
+   - and so on...
+
+   In main's call to printf("%d %d\n", f(8)+1, 13), the value 13 is the third argument
+   and is stored in register a2 (x12). This can be seen at address 0x24:
+      24:  4635    li   a2, 13
+
+2. Where is the call to function f in the assembly code for main? Where is the call to g?
+
+   The compiler inlined both functions, so there are NO explicit calls (no jal instructions)
+   to either f or g.
+
+   - In main: f(8)+1 was computed entirely at compile time. The compiler inlined f,
+     which inlined g, and then performed constant folding: g(8)=11, f(8)=11, f(8)+1=12.
+     The result is simply "li a1, 12" at address 0x26.
+
+   - In f: The call to g was also inlined. Looking at function f (address 0xe),
+     there is no jal to g. Instead, f directly contains the body of g:
+        14:  250d    addiw a0, a0, 3
+
+   This is confirmed by comparing the bodies of g and f - they are identical
+   (both just do "addiw a0, a0, 3" then return).
+
+3. At what address is the function printf located?
+
+   printf is located at address 0x6f6, as shown in the assembly:
+      00000000000006f6 <printf>:
+
+4. What value is in the register ra just after the jal to printf in main?
+
+   The jal instruction at address 0x30 stores the return address (PC + 4) into ra.
+   Since the jal instruction is at 0x30 (a 4-byte instruction), the return address is:
+      ra = 0x30 + 4 = 0x34
+
+   So ra contains 0x34 immediately after the jal executes.
+
+5. Output of the following code, and big-endian analysis:
+
+      unsigned int i = 0x00646c72;
+      printf("H%x Wo%s", 57616, (char *) &i);
+
+   a) What is the output?
+
+      57616 in hexadecimal = 0xE110 (since 57616 = 14*4096 + 1*256 + 1*16 + 0)
+
+      On a little-endian (RISC-V) machine, the 4 bytes of i = 0x00646c72 are stored
+      in memory from low to high address as:
+        byte 0: 0x72 -> ASCII 'r'
+        byte 1: 0x6c -> ASCII 'l'
+        byte 2: 0x64 -> ASCII 'd'
+        byte 3: 0x00 -> null terminator '\0'
+
+      So (char *)&i points to the string "rld".
+      Therefore the output is: He110 World
+
+   b) If RISC-V were big-endian, what would you set i to?
+
+      On big-endian, 0x00646c72 would be stored as:
+        byte 0: 0x00 -> null terminator (string would be empty!)
+        byte 1: 0x64 -> 'd'
+        byte 2: 0x6c -> 'l'
+        byte 3: 0x72 -> 'r'
+
+      The string would be empty (first byte is 0x00), so %s would print nothing.
+      To get the same output "He110 World" on big-endian, we need the bytes in
+      memory to be: 0x72, 0x6c, 0x64, 0x00 (from low to high).
+      So: i = 0x726c6400
+
+   c) Would you need to change 57616?
+
+      No. 57616 is an integer value, and its hexadecimal representation (0xE110)
+      is a mathematical property of the number, independent of endianness.
+      printf("%x", 57616) always prints "e110" regardless of endianness.
+
+6. Output of printf("x=%d y=%d", 3);
+
+   The output will be something like: x=3 y=<garbage_value>
+
+   The format string has two %d specifiers but only one argument (3) is provided.
+   In the RISC-V calling convention:
+     - a1 = 3 (first %d, prints "3")
+     - a2 = whatever value happened to be in register a2 before the call
+
+   Since a2 is not explicitly set by the caller for this printf, it contains
+   whatever leftover/garbage value was previously in that register. The exact
+   value printed for y is unpredictable and depends on the prior execution state.
+   This is undefined behavior.

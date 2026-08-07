@@ -23,10 +23,19 @@ struct {
   struct run *freelist;
 } kmem;
 
+// Superpage (2MB) allocator
+#define NSUPERPAGE 16
+struct {
+  struct spinlock lock;
+  void *freelist[NSUPERPAGE];
+  int nfree;
+} supermem;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&supermem.lock, "superpage");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +44,54 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE) {
+    // Reserve 2MB-aligned blocks for superpage allocation
+    if(((uint64)p % SUPERPGSIZE) == 0 &&
+       p + SUPERPGSIZE <= (char*)pa_end &&
+       supermem.nfree < NSUPERPAGE) {
+      supermem.freelist[supermem.nfree++] = p;
+      p += SUPERPGSIZE - PGSIZE; // skip the rest of this 2MB block
+    } else {
+      kfree(p);
+    }
+  }
+}
+
+// Allocate a 2MB-aligned superpage. Returns 0 if none available.
+void *
+superalloc(void)
+{
+  void *p;
+
+  acquire(&supermem.lock);
+  if(supermem.nfree > 0) {
+    p = supermem.freelist[--supermem.nfree];
+    release(&supermem.lock);
+    memset(p, 5, SUPERPGSIZE); // fill with junk
+    return p;
+  }
+  release(&supermem.lock);
+  return 0;
+}
+
+// Free a 2MB superpage back to the pool,
+// or split into 4KB pages if the pool is full.
+void
+superfree(void *pa)
+{
+  if(((uint64)pa % SUPERPGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("superfree");
+
+  acquire(&supermem.lock);
+  if(supermem.nfree < NSUPERPAGE) {
+    supermem.freelist[supermem.nfree++] = pa;
+    release(&supermem.lock);
+  } else {
+    // Pool is full; split into 4KB pages
+    release(&supermem.lock);
+    for(char *p = (char*)pa; p < (char*)pa + SUPERPGSIZE; p += PGSIZE)
+      kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,

@@ -1,0 +1,145 @@
+============================================================
+MIT 6.S081/6.828 2025 Lab: Page Tables — Answers
+============================================================
+
+Part 1: Inspect a User-Process Page Table
+============================================================
+
+Question: For every page table entry in the print_pgtbl output,
+explain what it logically contains and what its permission bits are.
+
+The print_pgtbl output shows 20 entries (first 10 and last 10 pages
+of the pgtbltest process). Each PTE's low 10 bits form the permission
+flags. RISC-V Sv39 defines:
+
+  PTE_V (0x01) = Valid           PTE_R (0x02) = Readable
+  PTE_W (0x04) = Writable         PTE_X (0x08) = Executable
+  PTE_U (0x10) = User-accessible  bit 6 (0x40) = Accessed (A)
+  bit 7 (0x80) = Dirty (D)
+
+--- Low-address entries (user code / data / stack) ---
+
+va 0x0:      perm 0x5B = V+R+X+U+A
+  User text page (code). Readable, executable, user-accessible.
+  The A bit indicates the CPU has accessed this page.
+
+va 0x1000:   perm 0x5B = V+R+X+U+A
+  Second page of user text. Same permissions.
+
+va 0x2000:   perm 0x17 = V+R+W+U
+  User data page (initialized data / BSS). Readable, writable,
+  user-accessible. Not executable (W^X policy).
+
+va 0x3000:   perm 0x07 = V+R+W
+  Stack guard page. PTE_U is *cleared*, so user-mode access faults.
+  Protects the stack from growing downward into the data segment.
+
+va 0x4000:   perm 0xD7 = V+R+W+U+A+D
+  User stack. Readable, writable, user-accessible. Both A and D bits
+  are set, meaning the page has been read and written to.
+
+va 0x5000–0x9000:  perm 0x0 (not mapped)
+  Addresses above the current stack top that have not been allocated yet.
+
+--- High-address entries (kernel / shared pages) ---
+
+va 0x3FFFFFD000:  perm 0x13 = V+R+U
+  USYSCALL page. Read-only shared page between kernel and userspace
+  for fast getpid(). Userspace can read but not write (no PTE_W).
+
+va 0x3FFFFFE000:  perm 0xC7 = V+R+W+A+D
+  TRAPFRAME page. Saves user registers during trap handling.
+  Kernel read/write only (no PTE_U), preventing user tampering.
+
+va 0x3FFFFFF000:  perm 0x4B = V+R+X+A
+  TRAMPOLINE page. Code for switching between user and kernel page
+  tables during trap entry/exit. Kernel-use only (no PTE_U),
+  readable and executable.
+
+--- Unmapped high entries ---
+va 0x3FFFFF6000–0x3FFFFFC000:  perm 0x0
+  These addresses lie between USYSCALL and the user stack;
+  none are mapped for this process.
+
+These observations match xv6 book Figure 3.4 exactly.
+
+
+Part 2: Speed Up System Calls
+============================================================
+
+Question: Which other xv6 system call(s) could be made faster using
+this shared page? Explain how.
+
+Answer: sys_uptime()
+
+The sys_uptime() system call returns the number of clock ticks since
+boot. Currently it acquires the tickslock spinlock and reads the
+global `ticks` variable inside the kernel.
+
+By extending struct usyscall with an additional field:
+
+    struct usyscall {
+      int pid;
+      int ticks;   // NEW: cached ticks value
+    };
+
+The kernel would update u->ticks on every clock interrupt (inside
+clockintr() in trap.c). Then a userspace ugettime() function could
+read ticks directly from the USYSCALL page without an ecall trap.
+
+This pattern is analogous to Linux's vDSO, which caches clock_gettime
+data in a shared read-only page mapped into every process.
+
+
+Part 3: Print a Page Table
+============================================================
+
+Question: For every leaf page in the vmprint output, explain what it
+logically contains, what its permission bits are, and how it relates
+to the output of print_pgtbl().
+
+The vmprint output displays the full 3-level page table tree.
+Leaf pages are at depth 3 (level 0, 4KB pages):
+
+  L0[0]   va 0x0000000000000000  perm 0x5B = V+R+X+U+A
+    → User text (code). Matches print_pgtbl va 0x0.
+
+  L0[1]   va 0x0000000000001000  perm 0x5B = V+R+X+U+A
+    → User text (code). Matches print_pgtbl va 0x1000.
+
+  L0[2]   va 0x0000000000002000  perm 0x17 = V+R+W+U
+    → User data. Matches print_pgtbl va 0x2000.
+
+  L0[3]   va 0x0000000000003000  perm 0x07 = V+R+W
+    → Stack guard page. Matches print_pgtbl va 0x3000.
+
+  L0[4]   va 0x0000000000004000  perm 0xD7 = V+R+W+U+A+D
+    → User stack. Matches print_pgtbl va 0x4000.
+
+  L0[509] va 0x0000003fffffd000  perm 0x13 = V+R+U
+    → USYSCALL (fast getpid). Was 0x0 (unmapped) in Part 1
+      before our implementation; now correctly mapped.
+
+  L0[510] va 0x0000003fffffe000  perm 0xC7 = V+R+W+A+D
+    → TRAPFRAME. Matches print_pgtbl va 0x3FFFFFE000.
+
+  L0[511] va 0x0000003ffffff000  perm 0x4B = V+R+X+A
+    → TRAMPOLINE. Matches print_pgtbl va 0x3FFFFFF000.
+
+Relationship: print_pgtbl shows a flat list of (va, pte) pairs for
+specific pages using the pgpte() system call. vmprint shows the
+hierarchical structure — how those same leaf PTEs are reached through
+the 3-level tree (L2 → L1 → L0). The tree structure reveals:
+
+  - L2[0] → L1[0] → L0[0..4]  : all user pages (code, data, stack)
+  - L2[255] → L1[511] → L0[509..511] : kernel/shared pages
+
+The vmprint output confirms that (a) our USYSCALL mapping (Part 2)
+is correctly placed at L2[255] → L1[511] → L0[509], and (b) no
+superpages appear in the base process (all leaves are at level 0
+with 4KB granularity), which is expected since superpages only
+appear after large sbrk() calls (Part 4).
+
+Non-leaf entries (depth 1 and 2) are page-table page pointers with
+perm = PTE_V only (no R/W/X bits), indicating they point to the
+next level of the tree rather than mapping memory directly.

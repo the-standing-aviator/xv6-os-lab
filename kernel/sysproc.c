@@ -89,12 +89,12 @@ sys_pause(void)
 }
 
 
-#ifdef LAB_PGTBL
+
 int
 sys_pgpte(void)
 {
   uint64 va;
-  struct proc *p;  
+  struct proc *p;
 
   p = myproc();
   argaddr(0, &va);
@@ -104,19 +104,17 @@ sys_pgpte(void)
   }
   return 0;
 }
-#endif
 
-#ifdef LAB_PGTBL
 int
 sys_kpgtbl(void)
 {
-  struct proc *p;  
+  struct proc *p;
 
   p = myproc();
   vmprint(p->pagetable);
   return 0;
 }
-#endif
+
 
 
 uint64

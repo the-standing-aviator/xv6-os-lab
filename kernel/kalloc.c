@@ -23,10 +23,17 @@ struct {
   struct run *freelist;
 } kmem;
 
+// reference count for each physical page
+// index: physical address / PGSIZE
+#define PA2IDX(pa) (((uint64)(pa)) / PGSIZE)
+#define REFCOUNT_SIZE ((PHYSTOP) / PGSIZE)
+uint8 refcount[REFCOUNT_SIZE];
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  memset(refcount, 0, sizeof(refcount));
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -50,6 +57,18 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&kmem.lock);
+  {
+    int idx = PA2IDX(pa);
+    if(refcount[idx] > 1){
+      refcount[idx]--;
+      release(&kmem.lock);
+      return;
+    }
+    refcount[idx] = 0;
+  }
+  release(&kmem.lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +95,19 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r){
     memset((char*)r, 5, PGSIZE); // fill with junk
+    refcount[PA2IDX((uint64)r)] = 1;
+  }
   return (void*)r;
+}
+
+// Increment reference count for a physical page (for COW sharing).
+void
+incref(void *pa)
+{
+  int idx = PA2IDX((uint64)pa);
+  acquire(&kmem.lock);
+  refcount[idx]++;
+  release(&kmem.lock);
 }

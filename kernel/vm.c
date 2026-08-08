@@ -288,18 +288,16 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 }
 
 // Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
+// its memory into a child's page table for COW.
+// Share physical pages; mark writable pages as COW
+// in both parent and child.
 // returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
@@ -308,13 +306,25 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       continue;   // physical page hasn't been allocated
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    // If page is writable, make it COW in both parent and child.
+    if(flags & PTE_W){
+      // Clear PTE_W and set PTE_COW in parent's PTE
+      *pte = (*pte & ~PTE_W) | PTE_COW;
+      // Update flags for child mapping (also COW, no write)
+      flags = (*pte & 0x3FF);
+    }
+
+    // Map the same physical page into the child.
+    // For previously-writable pages, this creates a COW mapping.
+    // For read-only pages (text segment), share as-is.
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
+      // Restore parent PTEs for pages we've already modified?
+      // The error path uvmunmap below will kfree pages, but kfree
+      // now uses refcounting so it won't free shared pages.
       goto err;
     }
+    incref((void*)pa);
   }
   return 0;
 
@@ -349,19 +359,28 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-  
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
-        return -1;
-      }
-    }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if((*pte & PTE_W) == 0)
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0) {
+      // Page not present or not a user page: lazy allocate
+      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
+        return -1;
+    } else if((*pte & PTE_COW) != 0) {
+      // COW page: break the COW and make it writable
+      if((pa0 = vmfault(pagetable, va0, 1)) == 0)
+        return -1;
+    } else if((*pte & PTE_W) == 0) {
+      // Truly read-only page (text segment)
       return -1;
-      
+    } else {
+      pa0 = PTE2PA(*pte);
+    }
+
+    // Re-verify that the page is now writable
+    pte = walk(pagetable, va0, 0);
+    if(pte == 0 || (*pte & PTE_W) == 0)
+      return -1;
+
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
@@ -445,31 +464,56 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
+// Handle a page fault for virtual address va.
+// If the page is not mapped: lazy allocation (zero-fill a new page).
+// If the page is a COW mapping and this is a write: copy the page.
+// write=1 means the fault was a write/store fault.
+// Returns physical address on success, 0 on failure.
 uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+vmfault(pagetable_t pagetable, uint64 va, int write)
 {
-  uint64 mem;
   struct proc *p = myproc();
 
   if (va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+
+  pte_t *pte = walk(pagetable, va, 0);
+
+  // Case 1: Page not present — lazy allocation.
+  if(pte == 0 || (*pte & PTE_V) == 0){
+    uint64 mem = (uint64) kalloc();
+    if(mem == 0){
+      setkilled(p);
+      return 0;
+    }
+    memset((void *) mem, 0, PGSIZE);
+    if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+      kfree((void *)mem);
+      setkilled(p);
+      return 0;
+    }
+    return mem;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
+
+  // Case 2: COW write fault — copy the page and make it writable.
+  if(write && (*pte & PTE_COW) && (*pte & PTE_U)){
+    uint64 oldpa = PTE2PA(*pte);
+    uint64 newpa = (uint64) kalloc();
+    if(newpa == 0){
+      setkilled(p);
+      return 0;
+    }
+    memmove((void *)newpa, (void *)oldpa, PGSIZE);
+    // Build new PTE: writable, clear COW, keep other flags
+    uint64 newflags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
+    *pte = PA2PTE(newpa) | newflags | PTE_V;
+    // Drop reference to old shared page
+    kfree((void *)oldpa);
+    return newpa;
   }
-  return mem;
+
+  return 0;
 }
 
 int

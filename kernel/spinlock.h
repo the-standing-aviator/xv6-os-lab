@@ -12,9 +12,11 @@ struct spinlock {
 };
 
 #ifdef LAB_LOCK
-// Reader-writer lock.
+// Reader-writer lock with writer priority.
 struct rwspinlock {
-  // Replace this with your implementation.
-  struct spinlock l;
+  int readers;              // number of active readers
+  int writer;               // 1 if a writer holds the lock
+  int writers_waiting;      // number of writers waiting to acquire
+  struct spinlock lk;       // protects the above fields
 };
 #endif

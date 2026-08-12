@@ -105,7 +105,33 @@ e1000_transmit(char *buf, int len)
   // so that the caller knows to free buf.
   //
 
-  
+  acquire(&e1000_lock);
+
+  // Get the index of the next descriptor to use
+  uint32 idx = regs[E1000_TDT];
+  struct tx_desc *desc = &tx_ring[idx];
+
+  // Check if the descriptor is available (previous send completed)
+  if(!(desc->status & E1000_TXD_STAT_DD)){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // Free the old buffer if there was one
+  if(desc->addr != 0){
+    kfree((char *)desc->addr);
+  }
+
+  // Fill in the descriptor
+  desc->addr = (uint64)buf;
+  desc->length = len;
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  desc->status &= ~E1000_TXD_STAT_DD;
+
+  // Tell the E1000 about the new descriptor
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
@@ -119,6 +145,38 @@ e1000_recv(void)
   // Create and deliver a buf for each packet (using net_rx()).
   //
 
+  acquire(&e1000_lock);
+
+  // Get the index of the next received packet
+  uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  // Process all available packets
+  while(rx_ring[idx].status & E1000_RXD_STAT_DD){
+    char *buf = (char *)rx_ring[idx].addr;
+    int len = rx_ring[idx].length;
+
+    // Allocate a new buffer for this descriptor
+    char *newbuf = kalloc();
+    if(newbuf){
+      rx_ring[idx].addr = (uint64)newbuf;
+    }
+    // Clear the status bits
+    rx_ring[idx].status = 0;
+
+    // Update the tail register
+    regs[E1000_RDT] = idx;
+
+    // Move to the next descriptor
+    idx = (idx + 1) % RX_RING_SIZE;
+
+    // Release lock before delivering to network stack,
+    // since net_rx/arp_rx may call e1000_transmit which needs the lock.
+    release(&e1000_lock);
+    net_rx(buf, len);
+    acquire(&e1000_lock);
+  }
+
+  release(&e1000_lock);
 }
 
 void

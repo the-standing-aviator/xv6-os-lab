@@ -19,10 +19,35 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+#define UDP_MAX_PORTS 32
+#define UDP_MAX_QUEUE 16
+
+struct udp_pkt {
+  char *buf;       // complete packet buffer (to kfree later)
+  uint32 src_ip;
+  uint16 src_port;
+  uint16 dst_port;
+  int payload_len; // length of UDP payload
+  char *payload;   // pointer to payload within buf
+};
+
+struct port_entry {
+  int valid;
+  int port;
+  struct udp_pkt queue[UDP_MAX_QUEUE];
+  int head;
+  int tail;
+  int count;
+};
+
+static struct port_entry ports[UDP_MAX_PORTS];
+static struct spinlock port_lock;
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  initlock(&port_lock, "port_lock");
 }
 
 
@@ -34,10 +59,33 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
+  argint(0, &port);
 
+  acquire(&port_lock);
+
+  // Check if already bound
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(ports[i].valid && ports[i].port == port){
+      release(&port_lock);
+      return 0;
+    }
+  }
+
+  // Find an empty slot
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(!ports[i].valid){
+      ports[i].valid = 1;
+      ports[i].port = port;
+      ports[i].head = 0;
+      ports[i].tail = 0;
+      ports[i].count = 0;
+      release(&port_lock);
+      return 0;
+    }
+  }
+
+  release(&port_lock);
   return -1;
 }
 
@@ -74,10 +122,69 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport;
+  uint64 src_addr;
+  uint64 sport_addr;
+  uint64 buf_addr;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  acquire(&port_lock);
+
+  // Find the port entry
+  struct port_entry *pe = 0;
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(ports[i].valid && ports[i].port == dport){
+      pe = &ports[i];
+      break;
+    }
+  }
+
+  if(pe == 0){
+    release(&port_lock);
+    return -1;
+  }
+
+  // Wait for a packet
+  while(pe->count == 0){
+    sleep(pe, &port_lock);
+  }
+
+  // Dequeue
+  struct udp_pkt *pkt = &pe->queue[pe->head];
+  pe->head = (pe->head + 1) % UDP_MAX_QUEUE;
+  pe->count--;
+
+  release(&port_lock);
+
+  // Copy to user space
+  struct proc *p = myproc();
+  int n = pkt->payload_len;
+  if(n > maxlen)
+    n = maxlen;
+
+  if(copyout(p->pagetable, buf_addr, pkt->payload, n) < 0){
+    kfree(pkt->buf);
+    return -1;
+  }
+
+  if(copyout(p->pagetable, src_addr, (char *)&pkt->src_ip, sizeof(pkt->src_ip)) < 0){
+    kfree(pkt->buf);
+    return -1;
+  }
+
+  if(copyout(p->pagetable, sport_addr, (char *)&pkt->src_port, sizeof(pkt->src_port)) < 0){
+    kfree(pkt->buf);
+    return -1;
+  }
+
+  kfree(pkt->buf);
+  return n;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -191,7 +298,53 @@ ip_rx(char *buf, int len)
   //
   // Your code here.
   //
-  
+
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+
+  // Only handle UDP packets
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *)(ip + 1);
+  uint16 dport = ntohs(udp->dport);
+
+  acquire(&port_lock);
+
+  // Find the port entry
+  struct port_entry *pe = 0;
+  for(int i = 0; i < UDP_MAX_PORTS; i++){
+    if(ports[i].valid && ports[i].port == dport){
+      pe = &ports[i];
+      break;
+    }
+  }
+
+  // Drop packet if port not bound or queue is full
+  if(pe == 0 || pe->count >= UDP_MAX_QUEUE){
+    release(&port_lock);
+    kfree(buf);
+    return;
+  }
+
+  // Enqueue
+  struct udp_pkt *pkt = &pe->queue[pe->tail];
+  pkt->buf = buf;
+  pkt->src_ip = ntohl(ip->ip_src);
+  pkt->src_port = ntohs(udp->sport);
+  pkt->dst_port = dport;
+  int ulen = ntohs(udp->ulen);
+  pkt->payload_len = ulen - sizeof(struct udp);
+  pkt->payload = (char *)(udp + 1);
+
+  pe->tail = (pe->tail + 1) % UDP_MAX_QUEUE;
+  pe->count++;
+
+  wakeup(pe);
+
+  release(&port_lock);
 }
 
 //

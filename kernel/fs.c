@@ -397,7 +397,8 @@ ireclaim(int dev)
 // The content (data) associated with each inode is stored
 // in blocks on the disk. The first NDIRECT block numbers
 // are listed in ip->addrs[].  The next NINDIRECT blocks are
-// listed in block ip->addrs[NDIRECT].
+// listed in block ip->addrs[NDIRECT].  The next NDOUBLEINDIRECT
+// singly-indirect blocks are listed in block ip->addrs[NDIRECT+1].
 
 // Return the disk block address of the nth block in inode ip.
 // If there is no such block, bmap allocates one.
@@ -439,6 +440,51 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  bn -= NINDIRECT;
+
+  if(bn < NDOUBLEINDIRECT * NINDIRECT){
+    // Load double-indirect block, allocating if necessary.
+    uint dblk = bn / NINDIRECT;
+    uint iblk = bn % NINDIRECT;
+
+    if((addr = ip->addrs[NDIRECT+1]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT+1] = addr;
+    }
+    // Read the double-indirect block.
+    struct buf *dbp = bread(ip->dev, addr);
+    uint *da = (uint*)dbp->data;
+
+    // Allocate singly-indirect block in the double-indirect block if needed.
+    if((addr = da[dblk]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        da[dblk] = addr;
+        log_write(dbp);
+      } else {
+        brelse(dbp);
+        return 0;
+      }
+    }
+
+    // Read the singly-indirect block.
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+
+    // Allocate data block if needed.
+    if((addr = a[iblk]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[iblk] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    brelse(dbp);
+    return addr;
+  }
 
   panic("bmap: out of range");
 }
@@ -469,6 +515,27 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  if(ip->addrs[NDIRECT+1]){
+    struct buf *dbp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    uint *da = (uint*)dbp->data;
+    for(i = 0; i < NDOUBLEINDIRECT; i++){
+      if(da[i]){
+        bp = bread(ip->dev, da[i]);
+        a = (uint*)bp->data;
+        for(j = 0; j < NINDIRECT; j++){
+          if(a[j])
+            bfree(ip->dev, a[j]);
+        }
+        brelse(bp);
+        bfree(ip->dev, da[i]);
+        da[i] = 0;
+      }
+    }
+    brelse(dbp);
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
   }
 
   ip->size = 0;

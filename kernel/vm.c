@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -386,7 +389,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 1)) == 0) {
         return -1;
       }
     }
@@ -454,7 +457,43 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
+  struct vma *v;
 
+  // Handle a fault on an mmap'd region: lazily read the file page into a
+  // newly-allocated physical page and map it into the user address space.
+  if((v = vma_find(p, va)) != 0){
+    // A store fault on a non-writable mapping is a fatal error.
+    if(!read && !(v->prot & PROT_WRITE))
+      return 0;
+
+    va = PGROUNDDOWN(va);
+    if(ismapped(pagetable, va))
+      return 0;
+
+    mem = (uint64) kalloc();
+    if(mem == 0)
+      return 0;
+    memset((void *) mem, 0, PGSIZE);
+
+    int perm = PTE_U | PTE_R;
+    if(v->prot & PROT_WRITE)
+      perm |= PTE_W;
+
+    if(mappages(p->pagetable, va, PGSIZE, mem, perm) != 0){
+      kfree((void *) mem);
+      return 0;
+    }
+
+    // readi clamps the read to the file size, leaving the rest zeroed.
+    uint64 off = (va - v->addr) + v->off;
+    ilock(v->f->ip);
+    readi(v->f->ip, 0, mem, off, PGSIZE);
+    iunlock(v->f->ip);
+
+    return mem;
+  }
+
+  // Handle a fault on a lazily-allocated sbrk page.
   if (va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);

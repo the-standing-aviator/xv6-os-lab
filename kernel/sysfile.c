@@ -8,6 +8,7 @@
 #include "riscv.h"
 #include "defs.h"
 #include "param.h"
+#include "memlayout.h"
 #include "stat.h"
 #include "spinlock.h"
 #include "proc.h"
@@ -501,5 +502,168 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+// Find the VMA covering virtual address va, or 0 if none.
+struct vma*
+vma_find(struct proc *p, uint64 va)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(v->used && va >= v->addr && va < v->addr + v->len)
+      return v;
+  }
+  return 0;
+}
+
+// If page va of a MAP_SHARED mapping was modified, write it back to its
+// file, then unmap the page. If the mapping is MAP_PRIVATE the page is
+// simply discarded.
+static void
+vma_writeback(struct proc *p, struct vma *v, uint64 va)
+{
+  uint64 pa = walkaddr(p->pagetable, va);
+  if(pa == 0)
+    return;
+
+  if(v->flags & MAP_SHARED){
+    uint64 off = (va - v->addr) + v->off;
+    begin_op();
+    ilock(v->f->ip);
+    // Only write back the bytes that fall within the file; do not
+    // extend the file past its current size.
+    if(off < v->f->ip->size){
+      int n = PGSIZE;
+      if(off + n > v->f->ip->size)
+        n = v->f->ip->size - off;
+      writei(v->f->ip, 0, pa, off, n);
+    }
+    iunlock(v->f->ip);
+    end_op();
+  }
+
+  uvmunmap(p->pagetable, va, 1, 1);
+}
+
+// Unmap all of a process's mmap regions, writing back MAP_SHARED pages.
+// Called when a process exits.
+void
+vma_unmap_all(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(v->used){
+      for(uint64 a = v->addr; a < v->addr + v->len; a += PGSIZE)
+        vma_writeback(p, v, a);
+      fileclose(v->f);
+      v->used = 0;
+    }
+  }
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, len, off;
+  int prot, flags, fd;
+  struct proc *p = myproc();
+  struct file *f;
+  struct vma *v;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argaddr(5, &off);
+
+  // This lab only requires mapping at a kernel-chosen address (addr == 0)
+  // with offset == 0.
+  if(addr != 0 || off != 0 || len == 0)
+    return (uint64)-1;
+
+  if(fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0)
+    return (uint64)-1;
+
+  // A writable MAP_SHARED mapping needs a writable file.
+  if((prot & PROT_WRITE) && (flags & MAP_SHARED) && !f->writable)
+    return (uint64)-1;
+
+  // The mapping must be at least readable or writable.
+  if(!(prot & (PROT_READ | PROT_WRITE)))
+    return (uint64)-1;
+
+  // Find a free VMA slot.
+  for(v = p->vmas; v < &p->vmas[NVMA]; v++)
+    if(!v->used)
+      break;
+  if(v == &p->vmas[NVMA])
+    return (uint64)-1;
+
+  // Place mappings just below TRAPFRAME, allocating downward so they do
+  // not collide with the growable heap (which lives below p->sz).
+  uint64 va = TRAPFRAME - PGSIZE;
+  for(int i = 0; i < NVMA; i++)
+    if(p->vmas[i].used && p->vmas[i].addr < va)
+      va = p->vmas[i].addr;
+  va -= PGROUNDUP(len);
+
+  v->used = 1;
+  v->addr = va;
+  v->len = PGROUNDUP(len);
+  v->prot = prot;
+  v->flags = flags;
+  v->f = f;
+  v->off = off;
+
+  filedup(f);
+
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, len;
+  struct proc *p = myproc();
+  struct vma *v;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+
+  if(addr % PGSIZE != 0 || len == 0)
+    return -1;
+
+  v = vma_find(p, addr);
+  if(v == 0)
+    return -1;
+
+  // Clip the unmap range to the VMA (munmap may unmap the start, the end,
+  // or the whole region, but not punch a hole in the middle).
+  uint64 start = addr;
+  if(start < v->addr)
+    start = v->addr;
+  uint64 end = addr + len;
+  if(end > v->addr + v->len)
+    end = v->addr + v->len;
+
+  for(uint64 a = start; a < end; a += PGSIZE)
+    vma_writeback(p, v, a);
+
+  if(start == v->addr && end == v->addr + v->len){
+    // whole region removed
+    fileclose(v->f);
+    v->used = 0;
+  } else if(start == v->addr){
+    // removed from the start
+    v->off += end - start;
+    v->addr = end;
+    v->len -= end - start;
+  } else if(end == v->addr + v->len){
+    // removed from the end
+    v->len -= end - start;
+  }
+
   return 0;
 }
